@@ -42,13 +42,13 @@ def wide(fn, *a, **k):
         return fn(*a, use_container_width=True, **k)
 
 
-def chart(fig):
+def chart(fig, key):
     fig.update_layout(margin=dict(l=8, r=8, t=30, b=8), font=dict(family="Cairo"),
                       paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
     try:
-        st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
+        st.plotly_chart(fig, width="stretch", config={"displayModeBar": False}, key=key)
     except TypeError:
-        st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+        st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False}, key=key)
 
 
 # ================================================================== style
@@ -244,7 +244,7 @@ def donut(a, key):
     fig.update_layout(height=300, showlegend=True, legend=dict(orientation="h", y=-0.15),
                       annotations=[dict(text=f"<b>{round(a['spent']):,}</b><br>ج.م",
                                         showarrow=False, font_size=16)])
-    chart(fig)
+    chart(fig, f"donut_{key}")
 
 
 def cat_table(a):
@@ -274,7 +274,7 @@ def daily_chart(a):
                                  name="المعدل المثالي", line=dict(color="#f59e0b", dash="dash")))
     fig.update_layout(height=260, showlegend=True, legend=dict(orientation="h", y=1.15),
                       xaxis=dict(tickformat="%d/%m"), yaxis=dict(title=None))
-    chart(fig)
+    chart(fig, "daily")
     st.caption("المصاريف الثابتة (إيجار/فواتير) مش داخلة في الرسم ده. العمود الأحمر = يوم صرفت فيه أكتر من مرة ونص المعدل.")
 
 
@@ -489,7 +489,7 @@ with tab_hist:
         fig.add_trace(go.Bar(x=labels, y=[r["a"]["spent"] for r in reversed(rows)],
                              name="المصروف", marker_color="#0f766e"))
         fig.update_layout(barmode="group", height=260, legend=dict(orientation="h", y=1.15))
-        chart(fig)
+        chart(fig, "months")
 
         icons = {"good": "✅", "warn": "⚠️", "bad": "❌", "none": "➖"}
         pick = st.selectbox("اختار الفترة", range(len(rows)),
@@ -509,7 +509,7 @@ with tab_hist:
                 col = L.ar_date(r["start"], False)
                 for c in r["a"]["cats"]:
                     table.setdefault(c["name"], {})[col] = round(c["spent"])
-            st.dataframe(pd.DataFrame(table).T.fillna(0).astype(int), height=320)
+            st.dataframe(pd.DataFrame(table).T.fillna(0).astype(int), height=320, key="cat_months")
 
         csv = pd.DataFrame([{"التاريخ": e["date"], "البند": L.cat_name(db, e["cat"]),
                              "المبلغ": e["amount"], "ملاحظة": e.get("note", "")}
