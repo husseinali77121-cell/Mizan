@@ -117,7 +117,8 @@ def get_store() -> Store:
     if "store" not in st.session_state:
         st.session_state.store = Store(secret("GITHUB_TOKEN"), secret("GITHUB_REPO"),
                                        secret("GITHUB_BRANCH", "main"),
-                                       secret("DATA_PATH", "data/data.json"))
+                                       secret("DATA_PATH", "data/data.json"),
+                                       secret("DATA_KEY") or secret("APP_PASSWORD"))
     return st.session_state.store
 
 
@@ -126,8 +127,9 @@ def load_db(force=False):
         try:
             st.session_state.db = L.normalize_db(get_store().load())
             st.session_state.pop("save_error", None)
+            st.session_state.pop("load_error", None)
         except Exception as e:  # noqa: BLE001
-            st.session_state.db = st.session_state.get("db") or L.empty_db()
+            st.session_state.setdefault("db", L.empty_db())
             st.session_state.load_error = str(e)
     return st.session_state.db
 
@@ -158,12 +160,20 @@ T = today()
 S = db["settings"]
 
 if st.session_state.get("load_error"):
-    st.error(f"⚠️ معرفتش أقرا البيانات من GitHub: {st.session_state.load_error}")
+    # ممنوع نكمّل: أي حفظ دلوقتي هيكتب ملف فاضي فوق بياناتك الحقيقية
+    st.error(f"⚠️ معرفتش أقرا البيانات: {st.session_state.load_error}")
+    if wide(st.button, "🔄 حاول تاني"):
+        st.session_state.pop("load_error", None)
+        load_db(force=True)
+        st.rerun()
+    st.stop()
 if st.session_state.get("save_error"):
     st.error(f"❌ الحفظ على GitHub فشل — التعديل موجود هنا بس لسه متحفظش. "
              f"({st.session_state.save_error})")
 if not get_store().remote:
     st.warning("وضع تجربة: مفيش GITHUB_TOKEN في الـ Secrets، فالبيانات بتتحفظ محلياً بس.")
+elif not get_store().encrypted:
+    st.warning("⚠️ ملف البيانات مش مشفّر — لو الريبو public حط DATA_KEY في الـ Secrets.")
 
 
 # ================================================================== onboarding
@@ -559,7 +569,8 @@ with tab_set:
 
     st.markdown("##### البيانات")
     store = get_store()
-    st.caption(f"الحفظ: {'📦 ' + store.repo + ' / ' + store.path if store.remote else 'محلي'}")
+    st.caption(f"الحفظ: {'📦 ' + store.repo + ' / ' + store.path if store.remote else 'محلي'}"
+               f"{' · 🔒 مشفّر' if store.encrypted else ''}")
     c1, c2 = st.columns(2)
     if c1.button("🔄 تحديث من GitHub", help="لو سجّلت من جهاز تاني"):
         load_db(force=True)

@@ -18,13 +18,48 @@ class SaveConflict(Exception):
     pass
 
 
+class KeyError_(Exception):
+    pass
+
+
+def _fernet(secret: str):
+    from cryptography.fernet import Fernet
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+    kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=b"mizan-data-v1", iterations=390_000)
+    return Fernet(base64.urlsafe_b64encode(kdf.derive(secret.encode("utf-8"))))
+
+
 class Store:
+    """data_key: لو موجود، الملف بيتحفظ مشفّر (Fernet/AES) — ينفع الريبو يبقى public."""
+
     def __init__(self, token: str | None, repo: str | None, branch: str = "main",
-                 path: str = "data/data.json"):
+                 path: str = "data/data.json", data_key: str | None = None):
         self.token, self.repo, self.branch, self.path = token, repo, branch or "main", path
         self.sha: str | None = None
         self.remote = bool(token and repo)
         self.local_file = Path(__file__).parent / path
+        self.encrypted = bool(data_key)
+        self._f = _fernet(data_key) if data_key else None
+
+    # -------------------------------------------------------------- encryption
+    def _encode(self, data: dict) -> str:
+        if not self._f:
+            return json.dumps(data, ensure_ascii=False, indent=1)
+        token = self._f.encrypt(json.dumps(data, ensure_ascii=False).encode("utf-8")).decode()
+        return json.dumps({"encrypted": "fernet-pbkdf2-v1", "data": token}, indent=1)
+
+    def _decode(self, raw: bytes) -> dict:
+        obj = json.loads(raw.decode("utf-8"))
+        if isinstance(obj, dict) and obj.get("encrypted"):
+            if not self._f:
+                raise KeyError_("ملف البيانات مشفّر ومفيش DATA_KEY في الـ Secrets")
+            from cryptography.fernet import InvalidToken
+            try:
+                return json.loads(self._f.decrypt(obj["data"].encode()).decode("utf-8"))
+            except InvalidToken:
+                raise KeyError_("مفتاح التشفير (DATA_KEY) غلط — مش قادر أفك ملف البيانات") from None
+        return obj
 
     # -------------------------------------------------------------- github
     def _h(self):
@@ -38,7 +73,7 @@ class Store:
     def load(self) -> dict | None:
         if not self.remote:
             if self.local_file.exists():
-                return json.loads(self.local_file.read_text(encoding="utf-8"))
+                return self._decode(self.local_file.read_bytes())
             return None
         r = requests.get(self._url(), headers=self._h(), params={"ref": self.branch}, timeout=20)
         if r.status_code == 404:
@@ -53,10 +88,10 @@ class Store:
             rr = requests.get(j["download_url"], headers=self._h(), timeout=30)
             rr.raise_for_status()
             raw = rr.content
-        return json.loads(raw.decode("utf-8"))
+        return self._decode(raw)
 
     def save(self, data: dict, message: str) -> None:
-        text = json.dumps(data, ensure_ascii=False, indent=1)
+        text = self._encode(data)
         if not self.remote:
             self.local_file.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.local_file.with_suffix(".tmp")
