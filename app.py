@@ -57,7 +57,9 @@ st.markdown("""
 @import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;800&display=swap');
 html, body, [class*="css"], .stMarkdown, p, label, input, textarea, button, select,
 [data-testid="stMetricValue"], [data-testid="stMetricLabel"] {font-family:'Cairo',sans-serif !important;}
-[data-testid="stAppViewContainer"] .block-container {direction:rtl; padding-top:1.2rem; max-width:760px;}
+[data-testid="stAppViewContainer"] .block-container {direction:rtl; padding-top:4rem; max-width:760px;}
+[data-testid="stMainBlockContainer"] {padding-top:4rem;}
+header[data-testid="stHeader"] {background:rgba(255,255,255,.92); backdrop-filter:blur(6px);}
 [data-testid="stMarkdownContainer"], .stMetric, label {text-align:right;}
 .js-plotly-plot, [data-testid="stDataFrame"], [data-testid="stDataEditor"] {direction:ltr;}
 .stTabs [data-baseweb="tab-list"] {gap:2px; overflow-x:auto;}
