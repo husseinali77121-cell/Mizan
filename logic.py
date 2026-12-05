@@ -305,13 +305,25 @@ def analyze(db: dict, today: date, start: date | None = None) -> dict:
 
 
 # ------------------------------------------------------------------ quick entry
+# "1,500" / "1.500" / "12,000" = آلاف؛ "12.5" / "12,5" = كسور.
+_AMOUNT_RE = r"\d{1,3}(?:[.,]\d{3})+(?![\d.,])|\d+(?:[.,]\d+)?"
+
+
+def _to_amount(s: str) -> float:
+    if re.fullmatch(r"\d{1,3}(?:[.,]\d{3})+", s):
+        return float(re.sub(r"[.,]", "", s))
+    return float(s.replace(",", "."))
+
+
 def parse_quick(text: str, db: dict, today: date) -> dict | None:
     """'150 أكل' أو 'تاكسي 60 امبارح' → مصروف."""
     t = (text or "").translate(_AR_DIGITS).strip()
-    m = re.search(r"\d+(?:[.,]\d+)?", t)
+    m = re.search(_AMOUNT_RE, t)
     if not m:
         return None
-    amount = float(m.group().replace(",", "."))
+    amount = _to_amount(m.group())
+    if amount <= 0:
+        return None
     rest = (t[:m.start()] + " " + t[m.end():]).strip()
     when = today
     for w, delta in (("اول امبارح", 2), ("أول امبارح", 2), ("امبارح", 1), ("إمبارح", 1),
