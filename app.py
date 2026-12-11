@@ -1,7 +1,6 @@
 """ميزان — متابعة المرتب والمصروفات والصلاة."""
 from __future__ import annotations
 
-import hashlib
 import json
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -11,7 +10,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 import logic as L
-from storage import SaveConflict, Store
+from storage import SaveConflict, Store, save_with_retry
 
 st.set_page_config(page_title="ميزان", page_icon="🌙", layout="centered",
                    initial_sidebar_state="collapsed")
@@ -91,20 +90,20 @@ def gate():
     pw = secret("APP_PASSWORD")
     if not pw or st.session_state.get("auth"):
         return
-    key = hashlib.sha256(f"mizan:{pw}".encode()).hexdigest()[:20]
-    if st.query_params.get("k") == key:
+    tok = st.query_params.get("k")
+    if tok and L.check_login_token(tok, pw):
         st.session_state.auth = True
         return
     st.markdown("<div class='hero'><b>🌙 ميزان</b><br><small>مرتبك ومصروفك وصلاتك</small></div>",
                 unsafe_allow_html=True)
     with st.form("login"):
         p = st.text_input("كلمة السر", type="password")
-        remember = st.checkbox("افتكرني على الجهاز ده (احفظ الصفحة في المفضلة بعد الدخول)", value=True)
+        remember = st.checkbox("افتكرني على الجهاز ده ٣٠ يوم (احفظ الصفحة في المفضلة بعد الدخول)", value=True)
         if wide(st.form_submit_button, "دخول"):
             if p == pw:
                 st.session_state.auth = True
                 if remember:
-                    st.query_params["k"] = key
+                    st.query_params["k"] = L.make_login_token(pw)
                 st.rerun()
             else:
                 st.error("كلمة السر غلط")
@@ -136,24 +135,21 @@ def load_db(force=False):
     return st.session_state.db
 
 
-def apply(op, message: str) -> bool:
-    """يطبّق التعديل ويحفظه في الريبو فوراً. لو جهاز تاني حفظ قبلنا: نجيب الأحدث ونعيد التعديل."""
+def apply(op, label: str) -> bool:
+    """يطبّق التعديل ويحفظه في الريبو فوراً. لو جهاز تاني حفظ قبلنا: نجيب الأحدث ونعيد التعديل.
+    `label` للعرض هنا بس — مش بيتبعت لـ GitHub (رسالة الـ commit ثابتة: storage.COMMIT_MESSAGE)."""
     store = get_store()
-    db = st.session_state.db
-    op(db)
     try:
-        try:
-            store.save(db, message)
-        except SaveConflict:
-            fresh = L.normalize_db(store.load())
-            op(fresh)
-            store.save(fresh, message)
-            st.session_state.db = fresh
+        st.session_state.db = save_with_retry(store, st.session_state.db, op, L.normalize_db)
         st.session_state.pop("save_error", None)
         st.toast("✅ اتحفظ")
         return True
+    except SaveConflict:
+        st.session_state.save_error = (f"{label}: الملف اتغيّر من جهاز تاني أثناء الحفظ "
+                                       "— التعديل لسه هنا، جرّب تاني")
+        return False
     except Exception as e:  # noqa: BLE001
-        st.session_state.save_error = f"{message}: {e}"
+        st.session_state.save_error = f"{label}: {e}"
         return False
 
 

@@ -13,6 +13,10 @@ import requests
 
 API = "https://api.github.com"
 
+# الريبو public: رسالة الـ commit لازم متكشفش أي حاجة عن البيانات (مبالغ/بنود/صلاة).
+# كل حفظ بيستخدم نفس الرسالة الثابتة دي.
+COMMIT_MESSAGE = "update data"
+
 
 class SaveConflict(Exception):
     pass
@@ -90,7 +94,8 @@ class Store:
             raw = rr.content
         return self._decode(raw)
 
-    def save(self, data: dict, message: str) -> None:
+    def save(self, data: dict, message: str | None = None) -> None:
+        """يحفظ البيانات. `message` بيتجاهل عمداً — رسالة الـ commit دايماً COMMIT_MESSAGE."""
         text = self._encode(data)
         if not self.remote:
             self.local_file.parent.mkdir(parents=True, exist_ok=True)
@@ -98,13 +103,36 @@ class Store:
             tmp.write_text(text, encoding="utf-8")
             os.replace(tmp, self.local_file)
             return
-        body = {"message": message[:120], "branch": self.branch,
+        body = {"message": COMMIT_MESSAGE, "branch": self.branch,
                 "content": base64.b64encode(text.encode("utf-8")).decode()}
         if self.sha:
             body["sha"] = self.sha
         r = requests.put(self._url(), headers=self._h(), json=body, timeout=30)
-        if r.status_code in (409, 422) and "sha" in r.text.lower():
-            raise SaveConflict(r.text)
+        if is_conflict(r.status_code, r.text):
+            raise SaveConflict(f"GitHub {r.status_code}: {r.text[:300]}")
         if r.status_code >= 400:
             raise RuntimeError(f"GitHub {r.status_code}: {r.text[:300]}")
         self.sha = r.json()["content"]["sha"]
+
+
+def is_conflict(status: int, text: str) -> bool:
+    """409 = الملف اتغيّر على GitHub (sha قديم) مهما كان نص الرد.
+    422 = conflict بس لو الرد بيتكلم عن الـ sha (مثلاً "sha" wasn't supplied / does not match)."""
+    if status == 409:
+        return True
+    return status == 422 and "sha" in (text or "").lower()
+
+
+def save_with_retry(store: Store, db: dict, op, normalize=lambda d: d) -> dict:
+    """يطبّق op على db ويحفظ. لو حصل conflict: يجيب أحدث نسخة (وده بيحدّث الـ sha)،
+    يعيد تطبيق op عليها، ويحفظ مرة واحدة كمان. بيرجّع النسخة اللي اتحفظت.
+    لو فشل تاني، الاستثناء بيطلع والتعديل لسه موجود في db (متضيّعش)."""
+    op(db)
+    try:
+        store.save(db)
+        return db
+    except SaveConflict:
+        fresh = normalize(store.load())
+        op(fresh)
+        store.save(fresh)
+        return fresh
