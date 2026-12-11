@@ -1,9 +1,36 @@
 """منطق البرنامج (بدون Streamlit) — حسابات الفترة والمصروفات والحكم والصلاة."""
 from __future__ import annotations
 
+import hashlib
+import hmac
 import re
+import time
 import uuid
 from datetime import date, timedelta
+
+LOGIN_TOKEN_DAYS = 30
+
+
+def make_login_token(password: str, now: float | None = None) -> str:
+    """توكن "افتكرني" اللي بيتحط في اللينك: وقت الإصدار + HMAC بكلمة السر. صالح LOGIN_TOKEN_DAYS يوم."""
+    issued = int(time.time() if now is None else now)
+    sig = hmac.new(password.encode("utf-8"), f"mizan-login:{issued}".encode(), hashlib.sha256).hexdigest()[:32]
+    return f"{issued}.{sig}"
+
+
+def check_login_token(token: str, password: str, now: float | None = None,
+                      max_days: int = LOGIN_TOKEN_DAYS) -> bool:
+    try:
+        issued_s, sig = str(token).split(".", 1)
+        issued = int(issued_s)
+    except (ValueError, TypeError):
+        return False
+    expected = make_login_token(password, issued).split(".", 1)[1]
+    if not hmac.compare_digest(sig, expected):
+        return False
+    now = time.time() if now is None else now
+    return -300 <= now - issued <= max_days * 86400
+
 
 PRAYERS = ["الفجر", "الظهر", "العصر", "المغرب", "العشاء"]
 
