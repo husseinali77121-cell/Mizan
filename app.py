@@ -10,7 +10,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 import logic as L
-from storage import SaveConflict, Store, save_with_retry
+from storage import Ledger, SaveConflict, Store
 
 st.set_page_config(page_title="ميزان", page_icon="🌙", layout="centered",
                    initial_sidebar_state="collapsed")
@@ -123,40 +123,70 @@ def get_store() -> Store:
     return st.session_state.store
 
 
+def get_ledger() -> Ledger:
+    if "ledger" not in st.session_state:
+        st.session_state.pop("store", None)  # صفحة كانت مفتوحة وقت تحديث البرنامج
+        st.session_state.ledger = Ledger(get_store(), L.normalize_db)
+    return st.session_state.ledger
+
+
 def load_db(force=False):
-    if force or "db" not in st.session_state:
+    if force or not get_ledger().loaded:
         try:
-            st.session_state.db = L.normalize_db(get_store().load())
-            st.session_state.pop("save_error", None)
+            get_ledger().load()
             st.session_state.pop("load_error", None)
         except Exception as e:  # noqa: BLE001
-            st.session_state.setdefault("db", L.empty_db())
             st.session_state.load_error = str(e)
+        st.session_state.db = get_ledger().view()
     return st.session_state.db
 
 
-def apply(op, label: str) -> bool:
-    """يطبّق التعديل ويحفظه في الريبو فوراً. لو جهاز تاني حفظ قبلنا: نجيب الأحدث ونعيد التعديل.
-    `label` للعرض هنا بس — مش بيتبعت لـ GitHub (رسالة الـ commit ثابتة: storage.COMMIT_MESSAGE)."""
-    store = get_store()
+def _save(run) -> bool:
+    """ينفّذ حفظ. النجاح = GitHub أكّد إنه حفظ كل حاجة، والفشل بيفضل باين فوق لحد ما يتحفظ."""
     try:
-        st.session_state.db = save_with_retry(store, st.session_state.db, op, L.normalize_db)
+        run()
         st.session_state.pop("save_error", None)
         st.toast("✅ اتحفظ")
         return True
     except SaveConflict:
-        st.session_state.save_error = (f"{label}: الملف اتغيّر من جهاز تاني أثناء الحفظ "
-                                       "— التعديل لسه هنا، جرّب تاني")
+        st.session_state.save_error = "الملف اتغيّر من جهاز تاني أثناء الحفظ"
         return False
     except Exception as e:  # noqa: BLE001
-        st.session_state.save_error = f"{label}: {e}"
+        st.session_state.save_error = str(e)
         return False
+    finally:
+        st.session_state.db = get_ledger().view()
+
+
+def apply(op, label: str) -> bool:
+    """يطبّق التعديل ويحفظه في الريبو فوراً، ومعاه أي تعديل قديم لسه متحفظش.
+    `label` للعرض هنا بس — مش بيتبعت لـ GitHub (رسالة الـ commit ثابتة: storage.COMMIT_MESSAGE)."""
+    return _save(lambda: get_ledger().add(op, label))
+
+
+def add_expense(e: dict) -> None:
+    """يسجّل مصروف ويعيد رسم الصفحة كلها، علشان الأرقام والتحذير يبقوا على آخر وضع."""
+    def op(d, e=e):
+        if not any(x["id"] == e["id"] for x in d["expenses"]):
+            d["expenses"].append(dict(e))
+    if apply(op, f"مصروف {L.money(e['amount'])} على {L.cat_name(db, e['cat'])}"):
+        left = L.analyze(st.session_state.db, T)["cash_left"]
+        st.session_state.saved_msg = (
+            f"اتسجل {L.money(e['amount'])} على {L.cat_name(db, e['cat'])} "
+            f"يوم {L.ar_date(L.d_(e['date']))} — فاضل معاك {L.money(left)}")
+    st.rerun()
 
 
 db = load_db()
 T = today()
 S = db["settings"]
 
+if get_ledger().pending:
+    st.error("❌ لسه متحفظش على GitHub: " + "، ".join(lbl for lbl, _ in get_ledger().pending)
+             + f". موجود في الصفحة دي بس، فما تقفلهاش ولا تكتبه تاني. ({st.session_state.get('save_error', '')})")
+    if wide(st.button, "🔄 احفظ دلوقتي", key="retry_save"):
+        _save(get_ledger().flush)
+        st.rerun()
 if st.session_state.get("load_error"):
     # ممنوع نكمّل: أي حفظ دلوقتي هيكتب ملف فاضي فوق بياناتك الحقيقية
     st.error(f"⚠️ معرفتش أقرا البيانات: {st.session_state.load_error}")
@@ -165,9 +195,6 @@ if st.session_state.get("load_error"):
         load_db(force=True)
         st.rerun()
     st.stop()
-if st.session_state.get("save_error"):
-    st.error(f"❌ الحفظ على GitHub فشل — التعديل موجود هنا بس لسه متحفظش. "
-             f"({st.session_state.save_error})")
 if not get_store().remote:
     st.warning("وضع تجربة: مفيش GITHUB_TOKEN في الـ Secrets، فالبيانات بتتحفظ محلياً بس.")
 elif not get_store().encrypted:
@@ -321,6 +348,8 @@ with tab_home:
 
 # ------------------------------------------------------------------ add expense
 with tab_add:
+    if st.session_state.get("saved_msg"):
+        st.success(st.session_state.pop("saved_msg"))
     cats = S["categories"]
     ids = [c["id"] for c in cats]
 
@@ -334,13 +363,7 @@ with tab_add:
                 st.error("اكتب رقم المبلغ")
             else:
                 e["ts"] = datetime.now(TZ).isoformat(timespec="seconds")
-
-                def op(d, e=e):
-                    if not any(x["id"] == e["id"] for x in d["expenses"]):
-                        d["expenses"].append(e)
-                if apply(op, f"مصروف {e['amount']:.0f} {e['cat']}"):
-                    st.success(f"اتسجل {L.money(e['amount'])} على {L.cat_name(db, e['cat'])} "
-                               f"يوم {L.ar_date(L.d_(e['date']))}")
+                add_expense(e)
 
     st.markdown("##### 📝 أو بالتفصيل")
     with st.form("add_exp", clear_on_submit=True):
@@ -359,13 +382,7 @@ with tab_add:
                 e = {"id": L.new_id(), "amount": float(amount), "cat": cat,
                      "date": when.isoformat(), "note": note.strip(),
                      "ts": datetime.now(TZ).isoformat(timespec="seconds")}
-
-                def op(d, e=e):
-                    if not any(x["id"] == e["id"] for x in d["expenses"]):
-                        d["expenses"].append(e)
-                if apply(op, f"مصروف {e['amount']:.0f} {e['cat']}"):
-                    st.success(f"اتسجل {L.money(e['amount'])} — فاضل معاك "
-                               f"{L.money(L.analyze(st.session_state.db, T)['cash_left'])}")
+                add_expense(e)
 
     with st.expander("💵 دخل إضافي في الفترة دي (مكافأة، شغل جانبي...)"):
         rec = db["cycles"].get(cur_key, {})
@@ -407,6 +424,7 @@ with tab_add:
     if not exps:
         st.caption("مفيش مصروفات.")
     last_day = None
+    on_github = {x["id"] for x in get_ledger().saved["expenses"]}
     for e in exps:
         if e["date"] != last_day:
             last_day = e["date"]
@@ -415,6 +433,8 @@ with tab_add:
                         unsafe_allow_html=True)
         c1, c2 = st.columns([6, 1])
         note = f" — {e['note']}" if e.get("note") else ""
+        if e["id"] not in on_github:
+            note += " · ⏳ لسه متحفظش"
         c1.markdown(f"{L.cat_name(db, e['cat'])}: **{L.money(e['amount'])}**{note}")
         if c2.button("🗑", key=f"del_{e['id']}", help="حذف"):
             def op(d, eid=e["id"]):

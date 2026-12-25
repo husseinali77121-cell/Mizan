@@ -4,7 +4,7 @@ import pytest
 
 import logic
 import storage
-from storage import COMMIT_MESSAGE, SaveConflict, Store, is_conflict, save_with_retry
+from storage import COMMIT_MESSAGE, Ledger, SaveConflict, Store, is_conflict
 
 
 class Resp:
@@ -90,20 +90,71 @@ def add(x):
     return op
 
 
+def ledger(fs, saved):
+    led = Ledger(fs, lambda d: d if d is not None else {"items": []})
+    led.saved, led.loaded = saved, True
+    return led
+
+
+def test_nothing_is_written_before_the_file_is_read():
+    fs = FakeStore(0, {"items": ["old"]})
+    led = Ledger(fs, lambda d: d if d is not None else {"items": []})
+    with pytest.raises(RuntimeError):
+        led.add(add("mine"), "mine")
+    assert fs.saved == []
+    led.load()
+    led.flush()
+    assert fs.saved == [{"items": ["old", "mine"]}]
+
+
 def test_retry_once_after_conflict_merges_onto_fresh_copy():
     fs = FakeStore(1, {"items": ["from-other-device"]})
-    out = save_with_retry(fs, {"items": []}, add("mine"))
+    led = ledger(fs, {"items": []})
+    led.add(add("mine"), "mine")
     assert fs.loads == 1
-    assert out == {"items": ["from-other-device", "mine"]} == fs.saved[-1]
+    assert led.view() == {"items": ["from-other-device", "mine"]} == fs.saved[-1]
+    assert led.pending == []
 
 
 def test_second_conflict_raises_and_keeps_pending_edit():
-    fs = FakeStore(2, {"items": []})
-    local = {"items": []}
+    fs = FakeStore(2, {"items": ["from-other-device"]})
+    led = ledger(fs, {"items": []})
     with pytest.raises(SaveConflict):
-        save_with_retry(fs, local, add("mine"))
-    assert local == {"items": ["mine"]}
+        led.add(add("mine"), "mine")
+    assert [lbl for lbl, _ in led.pending] == ["mine"]
     assert fs.saved == []
+    # الـ sha بقى بتاع النسخة الجديدة، فلازم النسخة اللي معانا تبقى هي كمان الجديدة
+    led.flush()
+    assert fs.saved[-1] == {"items": ["from-other-device", "mine"]}
+
+
+def test_every_unsaved_edit_goes_out_with_the_next_save():
+    fs = FakeStore(0, {"items": []})
+    led = ledger(fs, {"items": []})
+    real, fs.save = fs.save, lambda *a, **k: (_ for _ in ()).throw(OSError("no network"))
+    for x in ("first", "second"):
+        with pytest.raises(OSError):
+            led.add(add(x), x)
+    fs.save = real
+    led.add(add("third"), "third")
+    assert fs.saved == [{"items": ["first", "second", "third"]}]
+
+
+def test_missing_file_after_conflict_does_not_start_an_empty_one():
+    fs = FakeStore(1, None)
+    led = ledger(fs, {"items": ["old"]})
+    with pytest.raises(RuntimeError):
+        led.add(add("mine"), "mine")
+    assert fs.saved == [] and led.view() == {"items": ["old", "mine"]}
+
+
+def test_failed_read_does_not_move_the_sha(monkeypatch):
+    s = remote_store()
+    monkeypatch.setattr(storage.requests, "get", lambda *a, **k: Resp(
+        200, {"sha": "newer", "content": "e2Jyb2tlbg=="}))
+    with pytest.raises(ValueError):
+        s.load()
+    assert s.sha == "old"
 
 
 def test_login_token_roundtrip_and_expiry():
