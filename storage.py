@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import os
 from pathlib import Path
@@ -85,14 +86,15 @@ class Store:
             return None
         r.raise_for_status()
         j = r.json()
-        self.sha = j["sha"]
         if j.get("content"):
             raw = base64.b64decode(j["content"])
         else:  # ملف أكبر من 1MB — نجيبه raw
             rr = requests.get(j["download_url"], headers=self._h(), timeout=30)
             rr.raise_for_status()
             raw = rr.content
-        return self._decode(raw)
+        data = self._decode(raw)
+        self.sha = j["sha"]  # بعد ما القراءة تنجح بس: الـ sha لازم يفضل بتاع النسخة اللي معانا
+        return data
 
     def save(self, data: dict, message: str | None = None) -> None:
         """يحفظ البيانات. `message` بيتجاهل عمداً — رسالة الـ commit دايماً COMMIT_MESSAGE."""
@@ -123,16 +125,56 @@ def is_conflict(status: int, text: str) -> bool:
     return status == 422 and "sha" in (text or "").lower()
 
 
-def save_with_retry(store: Store, db: dict, op, normalize=lambda d: d) -> dict:
-    """يطبّق op على db ويحفظ. لو حصل conflict: يجيب أحدث نسخة (وده بيحدّث الـ sha)،
-    يعيد تطبيق op عليها، ويحفظ مرة واحدة كمان. بيرجّع النسخة اللي اتحفظت.
-    لو فشل تاني، الاستثناء بيطلع والتعديل لسه موجود في db (متضيّعش)."""
-    op(db)
-    try:
-        store.save(db)
+class Ledger:
+    """البيانات المحفوظة فعلاً على GitHub + التعديلات اللي لسه متحفظتش.
+
+    `saved`   = آخر نسخة GitHub أكّدها (وهي نفسها النسخة اللي `store.sha` بيشاور عليها).
+    `pending` = تعديلات فشل حفظها، بالترتيب. بتفضل هنا لحد ما الحفظ ينجح، وبتتعاد كلها
+                مع أول حفظ جاي — فمفيش تعديل بيضيع لو جهاز تاني حفظ في النص.
+    كل op لازم ينفع يتطبق مرتين من غير ما يتكرر (المصروف ليه id)، لأن الحفظ ممكن يكون
+    وصل GitHub والرد هو اللي ضاع.
+    """
+
+    def __init__(self, store: Store, normalize=lambda d: d):
+        self.store, self.normalize = store, normalize
+        self.saved: dict = normalize(None)
+        self.loaded = False
+        self.pending: list[tuple[str, object]] = []
+
+    def load(self) -> None:
+        """يجيب أحدث نسخة. التعديلات اللي لسه متحفظتش بتفضل في pending."""
+        self.saved = self.normalize(self.store.load())
+        self.loaded = True
+
+    def view(self) -> dict:
+        """اللي المفروض يظهر على الشاشة: المحفوظ + اللي لسه متحفظش."""
+        db = copy.deepcopy(self.saved)
+        for _, op in self.pending:
+            op(db)
         return db
-    except SaveConflict:
-        fresh = normalize(store.load())
-        op(fresh)
-        store.save(fresh)
-        return fresh
+
+    def add(self, op, label: str) -> None:
+        """يسجّل التعديل ويحاول يحفظه مع أي تعديل قديم مستني. لو فشل، الاستثناء بيطلع
+        والتعديل بيفضل في pending."""
+        self.pending.append((label, op))
+        self.flush()
+
+    def flush(self) -> None:
+        if not self.pending:
+            return
+        if not self.loaded:
+            raise RuntimeError("البيانات لسه متقرتش من GitHub")
+        db = self.view()
+        try:
+            self.store.save(db)
+        except SaveConflict:
+            fresh = self.store.load()
+            if fresh is None:
+                raise RuntimeError("ملف البيانات مش ظاهر على GitHub") from None
+            # لازم saved يتحدّث مع الـ sha: لو الحفظ التاني فشل، اللي بعده ميكتبش
+            # نسخة قديمة فوق اللي الجهاز التاني سجّله
+            self.saved = self.normalize(fresh)
+            db = self.view()
+            self.store.save(db)
+        self.saved = db
+        self.pending = []
