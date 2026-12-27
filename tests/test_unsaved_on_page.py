@@ -201,3 +201,50 @@ def test_page_open_during_the_update_reads_the_file_again(hub):
     a.run()
     quick(a, "111 أكل")
     assert hub.amounts() == [50, 111] and hub.data()["settings"]["salary"] == 10000
+
+
+# ── الاسترجاع من نسخة احتياطية ──
+RESTORE = "⚠️ استبدل البيانات الحالية بالنسخة دي"
+
+
+def upload(at, raw):
+    at.file_uploader[0].upload("backup.json", raw, "application/json")
+    at.run()
+    assert not at.exception
+    return at
+
+
+@pytest.mark.parametrize("raw", [b"", b"{}", b"[]", b'{"name": "other", "version": "1"}'])
+def test_a_wrong_backup_file_changes_nothing(hub, raw):
+    a = open_page()
+    quick(a, "111 أكل")
+    upload(a, raw)
+    assert any("مترفض" in e.value for e in a.error)
+    assert RESTORE not in [b.label for b in a.button]
+    assert hub.amounts() == [111] and hub.data()["settings"]["salary"] == 10000
+
+
+def test_restoring_an_older_backup_asks_before_erasing(hub):
+    a = open_page()
+    quick(a, "111 أكل")
+    backup = json.dumps(hub.data()).encode()
+    quick(a, "222 دوا")
+    upload(a, backup)
+    button = next(b for b in a.button if b.label == RESTORE)
+    assert button.disabled and any("1 مصروف" in w.value for w in a.warning)
+    next(c for c in a.checkbox if "امسح" in c.label).check()
+    a.run()
+    press(a, RESTORE)
+    assert hub.amounts() == [111]
+
+
+def test_restoring_what_is_missing_needs_no_question(hub):
+    a = open_page()
+    quick(a, "111 أكل")
+    backup = json.dumps(hub.data()).encode()
+    next(b for b in a.button if (b.key or "").startswith("del_")).click()
+    a.run()
+    assert hub.amounts() == []
+    upload(a, backup)
+    press(a, RESTORE)
+    assert hub.amounts() == [111]

@@ -126,7 +126,7 @@ def get_store() -> Store:
 def get_ledger() -> Ledger:
     if "ledger" not in st.session_state:
         st.session_state.pop("store", None)  # صفحة كانت مفتوحة وقت تحديث البرنامج
-        st.session_state.ledger = Ledger(get_store(), L.normalize_db)
+        st.session_state.ledger = Ledger(get_store(), L.normalize_db, L.check_loaded)
     return st.session_state.ledger
 
 
@@ -596,14 +596,24 @@ with tab_set:
     c2.download_button("⬇️ نسخة احتياطية", json.dumps(db, ensure_ascii=False, indent=1).encode("utf-8"),
                        f"mizan_backup_{T.isoformat()}.json", "application/json")
     up = st.file_uploader("استرجاع من نسخة احتياطية (JSON)", type=["json"])
-    if up is not None and st.button("⚠️ استبدل البيانات الحالية بالنسخة دي"):
+    if up is not None:
         try:
-            restored = L.normalize_db(json.loads(up.getvalue().decode("utf-8")))
-
-            def op(d, restored=restored):
-                d.clear()
-                d.update(json.loads(json.dumps(restored)))
-            apply(op, "استرجاع نسخة احتياطية")
-            st.rerun()
-        except Exception as e:  # noqa: BLE001
-            st.error(f"الملف مش سليم: {e}")
+            restored = L.read_backup(up.getvalue())
+        except L.BadData as e:
+            restored = None
+            st.error(f"⛔ الملف مترفض: {e}. بياناتك زي ما هي، ماتغيّرش فيها حاجة.")
+        if restored:
+            lost = L.lost_by_restore(db, restored)
+            st.info(f"النسخة فيها {L.backup_summary(restored)}.  \nالمتسجّل دلوقتي {L.backup_summary(db)}.")
+            sure = True
+            if lost:
+                st.warning(f"⚠️ {len(lost)} مصروف متسجّل دلوقتي ومش في النسخة (بإجمالي "
+                           f"{L.money(sum(float(e['amount']) for e in lost))}) هيتمسح. "
+                           "نزّل نسخة احتياطية من الزرار اللي فوق قبل ما تكمّل.")
+                # المفتاح فيه العدد: لو اتسجّل مصروف بعد التأكيد، التأكيد بيتطلب من جديد
+                sure = st.checkbox(f"أيوه، امسح الـ {len(lost)} مصروف دول", key=f"restore_ok_{len(lost)}")
+            if st.button("⚠️ استبدل البيانات الحالية بالنسخة دي", disabled=not sure) and sure:
+                def op(d, restored=restored, known={e["id"] for e in db["expenses"]}):
+                    L.restore_into(d, restored, known)
+                apply(op, "استرجاع نسخة احتياطية")
+                st.rerun()
