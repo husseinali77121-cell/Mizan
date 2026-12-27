@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
+import math
 import re
 import time
 import uuid
@@ -104,6 +106,96 @@ def normalize_db(db: dict | None) -> dict:
     if not s["categories"]:
         s["categories"] = [dict(c) for c in DEFAULT_CATEGORIES]
     return db
+
+
+class BadData(ValueError):
+    """ملف مش بيانات ميزان (أو فيه حاجة بايظة). الرسالة بتتعرض للمستخدم زي ما هي."""
+
+
+def check_loaded(db) -> None:
+    """ملف البيانات المقري من GitHub: لو فيه حاجة ومش بيانات ميزان، مايتعاملش كأنه فاضي
+    (أول حفظ بعدها كان هيكتب فوقه)."""
+    if db and not (isinstance(db, dict) and isinstance(db.get("expenses", []), list)
+                   and isinstance(db.get("settings", {}), dict) and ("expenses" in db or "settings" in db)):
+        raise BadData("ملف البيانات اللي على GitHub مش بيانات ميزان")
+
+
+def _is_number(x) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def _is_day(x) -> bool:
+    try:
+        return isinstance(x, str) and bool(date.fromisoformat(x))
+    except ValueError:
+        return False
+
+
+def read_backup(raw: bytes) -> dict:
+    """يقرا نسخة احتياطية نزلت من البرنامج، ويرفض أي ملف تاني قبل ما يلمس البيانات.
+
+    كان أي ملف JSON بيتقبل: اللي ناقص بيتكمّل بقيم فاضية، فملف غلط كان بيمسح كل المصروفات من غير رسالة.
+    """
+    try:
+        d = json.loads(raw.decode("utf-8-sig"))
+    except ValueError:                      # UnicodeDecodeError و JSONDecodeError من نفس النوع
+        raise BadData("الملف فاضي أو مش JSON سليم") from None
+    if isinstance(d, dict) and d.get("encrypted"):
+        raise BadData("ده ملف البيانات المشفّر بتاع GitHub، مش النسخة اللي بتنزل من زرار «نسخة احتياطية»")
+    if not isinstance(d, dict) or not isinstance(d.get("expenses"), list) or not isinstance(d.get("settings"), dict):
+        raise BadData("ده مش نسخة احتياطية من ميزان (مفيهوش مصروفات وإعدادات)")
+    s = d["settings"]
+    cats = s.get("categories")
+    if not isinstance(cats, list) or not cats or not all(
+            isinstance(c, dict) and isinstance(c.get("id"), str) and c["id"] and isinstance(c.get("name"), str)
+            and _is_number(c.get("budget", 0)) for c in cats):
+        raise BadData("البنود في الملف ناقصة أو بايظة")
+    if not all(_is_number(s.get(k, 0)) for k in ("salary", "pay_day", "savings_target")):
+        raise BadData("المرتب أو يوم القبض في الملف مش رقم")
+    bad = [i for i, e in enumerate(d["expenses"], 1)
+           if not (isinstance(e, dict) and isinstance(e.get("id"), str) and e["id"] and _is_number(e.get("amount"))
+                   and _is_day(e.get("date")) and isinstance(e.get("cat"), str)
+                   and isinstance(e.get("note", ""), str) and isinstance(e.get("ts", ""), str))]
+    if bad:
+        raise BadData(f"{len(bad)} مصروف في الملف ناقص أو بايظ (أولهم رقم {bad[0]})")
+    if len({e["id"] for e in d["expenses"]}) != len(d["expenses"]):
+        raise BadData("فيه مصروف متكرر في الملف")
+    cycles, prayers = d.get("cycles", {}), d.get("prayers", {})
+    if not isinstance(cycles, dict) or not all(
+            _is_day(k) and isinstance(c, dict) and _is_number(c.get("salary", 0)) and _is_number(c.get("savings_target", 0))
+            and isinstance(c.get("extras", []), list)
+            and all(isinstance(x, dict) and _is_number(x.get("amount", 0)) for x in c.get("extras", []))
+            for k, c in cycles.items()):
+        raise BadData("بيانات الشهور (المرتب والدخل الإضافي) في الملف بايظة")
+    if not isinstance(prayers, dict) or not all(_is_day(k) and isinstance(v, list) for k, v in prayers.items()):
+        raise BadData("بيانات الصلاة في الملف بايظة")
+    d = normalize_db(d)
+    for c in d["settings"]["categories"]:    # الصفحة بتقرا الخانات دي على طول
+        c.setdefault("icon", ""), c.setdefault("budget", 0.0), c.setdefault("fixed", False)
+    return d
+
+
+def backup_summary(db: dict) -> str:
+    ex = db["expenses"]
+    if not ex:
+        return "مفيهاش ولا مصروف"
+    days = sorted(e["date"] for e in ex)
+    return f"{len(ex)} مصروف بإجمالي {money(sum(float(e['amount']) for e in ex))}، من {days[0]} لحد {days[-1]}"
+
+
+def lost_by_restore(db: dict, backup: dict) -> list[dict]:
+    """المصروفات المتسجلة دلوقتي ومش موجودة في النسخة: دي اللي هتتمسح."""
+    kept = {e["id"] for e in backup["expenses"]}
+    return [e for e in db["expenses"] if e["id"] not in kept]
+
+
+def restore_into(d: dict, backup: dict, known: set) -> None:
+    """يحط النسخة مكان البيانات. مصروف سجّله جهاز تاني بعد التأكيد (مش في known) بيفضل."""
+    ids = {e["id"] for e in backup["expenses"]}
+    late = [e for e in d["expenses"] if e["id"] not in known and e["id"] not in ids]
+    d.clear()
+    d.update(json.loads(json.dumps(backup)))
+    d["expenses"].extend(late)
 
 
 def money(x: float) -> str:

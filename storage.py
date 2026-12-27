@@ -135,15 +135,17 @@ class Ledger:
     وصل GitHub والرد هو اللي ضاع.
     """
 
-    def __init__(self, store: Store, normalize=lambda d: d):
-        self.store, self.normalize = store, normalize
+    def __init__(self, store: Store, normalize=lambda d: d, check=lambda d: None):
+        self.store, self.normalize, self.check = store, normalize, check
         self.saved: dict = normalize(None)
         self.loaded = False
         self.pending: list[tuple[str, object]] = []
 
     def load(self) -> None:
         """يجيب أحدث نسخة. التعديلات اللي لسه متحفظتش بتفضل في pending."""
-        self.saved = self.normalize(self.store.load())
+        data = self.store.load()
+        self.check(data)          # ملف مش بتاعنا = خطأ يبان، مش بيانات فاضية يتحفظ فوقها
+        self.saved = self.normalize(data)
         self.loaded = True
 
     def view(self) -> dict:
@@ -171,6 +173,7 @@ class Ledger:
             fresh = self.store.load()
             if fresh is None:
                 raise RuntimeError("ملف البيانات مش ظاهر على GitHub") from None
+            self.check(fresh)
             # لازم saved يتحدّث مع الـ sha: لو الحفظ التاني فشل، اللي بعده ميكتبش
             # نسخة قديمة فوق اللي الجهاز التاني سجّله
             self.saved = self.normalize(fresh)
