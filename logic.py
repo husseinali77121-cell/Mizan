@@ -1,6 +1,7 @@
 """منطق البرنامج (بدون Streamlit) — حسابات الفترة والمصروفات والحكم والصلاة."""
 from __future__ import annotations
 
+import calendar
 import hashlib
 import hmac
 import json
@@ -152,6 +153,11 @@ def read_backup(raw: bytes) -> dict:
         raise BadData("البنود في الملف ناقصة أو بايظة")
     if not all(_is_number(s.get(k, 0)) for k in ("salary", "pay_day", "savings_target")):
         raise BadData("المرتب أو يوم القبض في الملف مش رقم")
+    rules = s.get("pay_days", [])
+    if not isinstance(rules, list) or not all(
+            isinstance(x, dict) and _is_number(x.get("day")) and (i == 0 or _is_day(x.get("from")) and _is_day(x.get("prev")))
+            for i, x in enumerate(rules)):
+        raise BadData("أيام القبض القديمة في الملف بايظة")
     bad = [i for i, e in enumerate(d["expenses"], 1)
            if not (isinstance(e, dict) and isinstance(e.get("id"), str) and e["id"] and _is_number(e.get("amount"))
                    and _is_day(e.get("date")) and isinstance(e.get("cat"), str)
@@ -237,17 +243,82 @@ def hijri(g: date) -> str:
 
 
 # ------------------------------------------------------------------ cycles
-def cycle_for(d: date, pay_day: int) -> tuple[date, date]:
-    """الفترة = من يوم القبض لحد اليوم اللي قبل القبض الجاي."""
-    p = min(max(1, int(pay_day or 1)), 28)
+def _month_cycle(d: date, day: int) -> tuple[date, date]:
+    """الفترة الشهرية العادية. يوم 31 في شهر أقصر = آخر يوم فيه (المرتب بينزل آخر الشهر)."""
+    p = min(max(1, int(day or 1)), 31)
+
+    def pay_date(y, m):
+        return date(y, m, min(p, calendar.monthrange(y, m)[1]))
+
     y, m = d.year, d.month
-    if d.day < p:
-        m -= 1
-        if m == 0:
-            m, y = 12, y - 1
-    start = date(y, m, p)
+    if d < pay_date(y, m):
+        y, m = (y - 1, 12) if m == 1 else (y, m - 1)
     ny, nm = (y + 1, 1) if m == 12 else (y, m + 1)
-    return start, date(ny, nm, p) - timedelta(days=1)
+    return pay_date(y, m), pay_date(ny, nm) - timedelta(days=1)
+
+
+def pay_rules(db: dict) -> list[dict]:
+    """يوم القبض عبر الوقت: [{"day"}, {"day", "from", "prev"}...]. كل قاعدة من أول فترة بتاعتها ("from")،
+    و"prev" هو بداية آخر فترة قبلها. لو اليوم ماتغيّرش قبل كده فهي قاعدة واحدة."""
+    s = db["settings"]
+    return s.get("pay_days") or [{"day": s.get("pay_day", 1)}]
+
+
+def cycle_for(d: date, pay) -> tuple[date, date]:
+    """الفترة = من يوم القبض لحد اليوم اللي قبل القبض الجاي. pay: رقم اليوم، أو pay_rules(db)."""
+    rules = pay if isinstance(pay, list) else [{"day": pay}]
+    i = max((k for k, x in enumerate(rules) if not x.get("from") or d_(x["from"]) <= d), default=0)
+    start, end = _month_cycle(d, rules[i]["day"])
+    if i + 1 < len(rules):                      # آخر فترة قبل ما يوم القبض يتغيّر: أطول أو أقصر من شهر
+        nxt, prev = d_(rules[i + 1]["from"]), d_(rules[i + 1]["prev"])
+        if start >= prev:
+            start, end = prev, nxt - timedelta(days=1)
+    return start, end
+
+
+def change_pay_day(db: dict, day: int, today: date, old_months: bool = False) -> None:
+    """يغيّر يوم القبض من الفترة الجاية. الشهور اللي فاتت بتفضل بحدودها ومصروفاتها وحكمها.
+
+    الفترة الحالية بتبدأ مكانها، وبتخلص عند أقرب يوم قبض جديد لنهايتها. old_months: اليوم كان غلط من الأول،
+    فالشهور القديمة كلها تتقسم عليه (ومرتب كل شهر بيروح مع شهره).
+    """
+    s, day = db["settings"], min(max(1, int(day)), 31)
+    rules = [dict(x) for x in pay_rules(db)]
+    if old_months:
+        moved: dict = {}
+        for k in sorted(db["cycles"]):
+            rec = db["cycles"][k]
+            nk = cycle_for(d_(k), day)[0].isoformat()
+            if nk in moved:                      # فترتين اتلموا في واحدة: الدخل الإضافي مايضيعش
+                moved[nk]["extras"] = moved[nk].get("extras", []) + rec.get("extras", [])
+            else:
+                moved[nk] = dict(rec)
+        db["cycles"], rules = moved, [{"day": day}]
+    elif day != rules[-1]["day"]:
+        cs, _ = cycle_for(today, rules)
+        while len(rules) > 1 and d_(rules[-1]["from"]) > cs:   # تغيير لسه مابدأش: بيتشال
+            rules.pop()
+        cs, ce = cycle_for(today, rules)
+        if day != rules[-1]["day"]:
+            old_next = ce + timedelta(days=1)
+            before = _month_cycle(old_next, day)[0]
+            after = _month_cycle(old_next, day)[1] + timedelta(days=1)
+            near = before if before > cs and old_next - before <= after - old_next else after
+            rules.append({"day": day, "from": near.isoformat(), "prev": cs.isoformat()})
+    s["pay_day"] = day
+    if len(rules) > 1:
+        s["pay_days"] = rules
+    else:
+        s.pop("pay_days", None)
+
+
+def cycle_key(db: dict, start: date) -> str:
+    """مفتاح بيانات الفترة (المرتب والدخل الإضافي): بدايتها، أو أي يوم جواها اتسجلت بيه قبل كده."""
+    cs, ce = cycle_for(start, pay_rules(db))
+    if cs.isoformat() in db["cycles"]:
+        return cs.isoformat()
+    inside = [k for k in db["cycles"] if _is_day(k) and cs <= d_(k) <= ce]
+    return min(inside, default=cs.isoformat())
 
 
 def cycle_label(start: date, end: date) -> str:
@@ -255,7 +326,7 @@ def cycle_label(start: date, end: date) -> str:
 
 
 def cycles_with_data(db: dict) -> list[date]:
-    pay = db["settings"].get("pay_day", 1)
+    pay = pay_rules(db)
     starts = {cycle_for(d_(e["date"]), pay)[0] for e in db["expenses"]}
     for k in db["cycles"]:
         try:
@@ -277,7 +348,7 @@ def cat_name(db: dict, cid: str) -> str:
 # ------------------------------------------------------------------ analysis
 def analyze(db: dict, today: date, start: date | None = None) -> dict:
     s = db["settings"]
-    pay = s.get("pay_day", 1)
+    pay = pay_rules(db)
     cs, ce = cycle_for(start or today, pay)
     total_days = (ce - cs).days + 1
     finished = today > ce
@@ -285,7 +356,7 @@ def analyze(db: dict, today: date, start: date | None = None) -> dict:
     elapsed = (as_of - cs).days + 1
     days_left = 0 if finished else total_days - elapsed + 1  # شامل النهارده
 
-    rec = db["cycles"].get(cs.isoformat(), {})
+    rec = db["cycles"].get(cycle_key(db, cs), {})
     salary = float(rec.get("salary", s.get("salary", 0)) or 0)
     extras = sum(float(x.get("amount", 0)) for x in rec.get("extras", []))
     income = salary + extras
@@ -434,33 +505,77 @@ def _to_amount(s: str) -> float:
     return float(s.replace(",", "."))
 
 
+# الرقم اللي بعده وحدة ده كمية مش فلوس: "٢ كيلو تفاح ١٢٠" = 120.
+_WEIGHTS = r"كيلو\w*|كجم|كغ|ك|جرام\w*|جم|لتر\w*|مل|متر"
+_COUNTS = (r"علب[ةه]?|كيس|[اأ]?كياس|كرتون[ةه]?|كراتين|دست[ةه]|حت[ةه]|حتت|قطع[ةه]?|رغيف|[اأ]رغف[ةه]|طبق|[اأ]طباق|زجاج[ةه]|[اإ]زاز[ةه]"
+           r"|[اأ]زايز|باكو|باكيت|عبو[ةه]|مر[ةه]|مرات|فرد|[اأ]فراد|نفر|[اأ]شخاص|يوم|[اأ]يام|[اأ]سبوع|[اأ]سابيع|شهر|شهور|ساع[ةه]|ساعات"
+           r"|سندوتش\w*|ساندوتش\w*|تذكر[ةه]|تذاكر|وجب[ةه]|وجبات|كوباي[ةه]|شريط|شرايط|كتاب|كتب|في المي[ةه]|%")
+_MONEY = r"ج\.?\s?م\b|جنيه\w*|جني[ةه]|ج(?!\w)|egp|le(?!\w)|l\.e"
+_DAY_WORDS = ((r"(?<!\w)[اأإآ]ول\s*(?:[اأإآ]?مبارح|[اأإآ]مس)(?!\w)", 2), (r"(?<!\w)[اأإآ]?مبارح(?!\w)", 1), (r"(?<!\w)[اأإآ]مس(?!\w)", 1),
+              (r"(?<!\w)(?:ال|[اأإآ])نهارد[ةه](?!\w)", 0))
+
+
+def quick_amounts(text: str) -> tuple[list[tuple[float, int, int]], bool]:
+    """الأرقام اللي ينفع تكون المبلغ، أرجحهم الأول: [(المبلغ، بدايته، نهايته)]، وهل فيه شك بينهم."""
+    t = (text or "").translate(_AR_DIGITS)
+    found, sure = [], []
+    for m in re.finditer(_AMOUNT_RE, t):
+        n, before, after = _to_amount(m.group()), t[:m.start()], t[m.end():]
+        whole = re.sub(r"\D", "", m.group())
+        if n <= 0 or len(whole) >= 9 or (len(whole) > 3 and whole[0] == "0"):      # رقم موبايل أو كود
+            continue
+        paid = re.match(rf"\s*(?:{_MONEY})", after, re.I)
+        by = re.search(r"(?<!\w)بـ*\s*$", before)
+        weight, count = (re.match(rf"\s*(?:{u})(?!\w)", after) for u in (_WEIGHTS, _COUNTS))
+        dated = re.search(r"(?<!\w)(?:يوم|رقم)\s*$", before)
+        end = m.end() + (paid.end() if paid else 0)
+        start = by.start() if by else m.start()
+        if paid or by:
+            sure.append((n, start, end))
+        found.append((n, start, end, bool(weight), bool(weight or count or dated)))
+    if sure:
+        return sorted(sure, key=lambda x: -x[0]), len(sure) > 1
+    left = [x[:3] for x in found if not x[4]]
+    if left:
+        left.sort(key=lambda x: -x[0])
+        # "3 قهوة 45" واضحة، و"100 أكل 40 تاكسي" لأ
+        return left, len(left) > 1 and left[1][0] * 3 > left[0][0]
+    # كل الأرقام كميات: "50 علبة" ممكن تكون فلوس، و"2 كيلو" لأ
+    left = [x[:3] for x in found if len(found) == 1 and (not x[3] or x[0] >= 10)]
+    return left, False
+
+
+def _plain(x: str) -> str:
+    """من غير فرق بين أ إ ا، و ة ه، و ى ي."""
+    x = re.sub("[أإآ]", "ا", str(x)).replace("ة", "ه").replace("ى", "ي")
+    return re.sub("[\u064b-\u0652\u0640]", "", x).lower()
+
+
 def parse_quick(text: str, db: dict, today: date) -> dict | None:
-    """'150 أكل' أو 'تاكسي 60 امبارح' → مصروف."""
-    t = (text or "").translate(_AR_DIGITS).strip()
-    m = re.search(_AMOUNT_RE, t)
-    if not m:
+    """'150 أكل' أو 'تاكسي 60 امبارح' أو '٢ كيلو تفاح ١٢٠' → مصروف. None = مفيش مبلغ واضح."""
+    t = (text or "").translate(_AR_DIGITS)
+    amounts, _ = quick_amounts(t)
+    if not amounts:
         return None
-    amount = _to_amount(m.group())
-    if amount <= 0:
-        return None
-    rest = (t[:m.start()] + " " + t[m.end():]).strip()
+    amount, a, b = amounts[0]
+    rest = (t[:a] + " " + t[b:]).strip()
     when = today
-    for w, delta in (("اول امبارح", 2), ("أول امبارح", 2), ("امبارح", 1), ("إمبارح", 1),
-                     ("أمس", 1), ("النهارده", 0), ("النهاردة", 0)):
-        if w in rest:
+    for w, delta in _DAY_WORDS:
+        if re.search(w, rest):
             when = today - timedelta(days=delta)
-            rest = rest.replace(w, " ").strip()
+            rest = re.sub(w, " ", rest, count=1).strip()
             break
     cid = None
-    low = rest.lower()
+    low = _plain(rest)
     for c in db["settings"]["categories"]:
-        if c["name"] and (c["name"] in rest or any(p in rest for p in c["name"].split() if len(p) > 2)):
+        name = _plain(c["name"] or "")
+        if name and (name in low or any(p in low for p in name.split() if len(p) > 2)):
             cid = c["id"]
             break
     if not cid:
         ids = set(cat_map(db))
         for k, words in KEYWORDS.items():
-            if k in ids and any(w.lower() in low for w in words):
+            if k in ids and any(_plain(w) in low for w in words):
                 cid = k
                 break
     if not cid:

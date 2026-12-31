@@ -207,7 +207,7 @@ if not S.get("salary"):
                 "<small>خطوة واحدة: قولّي مرتبك وبتقبض يوم كام.</small></div>", unsafe_allow_html=True)
     with st.form("onboard"):
         sal = st.number_input("مرتبك الشهري (ج.م)", min_value=0.0, step=500.0, format="%.0f")
-        pday = st.number_input("بتقبض يوم كام في الشهر؟", min_value=1, max_value=28, value=1)
+        pday = st.number_input("بتقبض يوم كام في الشهر؟ (31 = آخر يوم في الشهر)", min_value=1, max_value=31, value=1)
         sav = st.number_input("عايز توفر كام كل شهر؟ (اختياري)", min_value=0.0, step=100.0, format="%.0f")
         if wide(st.form_submit_button, "ابدأ ✅"):
             if sal <= 0:
@@ -306,7 +306,7 @@ tab_home, tab_add, tab_pray, tab_hist, tab_set = st.tabs(
     ["🏠 الرئيسية", "➕ مصروف", "🕌 الصلاة", "📅 الشهور", "⚙️ الإعدادات"])
 
 A = L.analyze(db, T)
-cur_key = A["start"].isoformat()
+cur_key = L.cycle_key(db, A["start"])
 
 # ------------------------------------------------------------------ home
 with tab_home:
@@ -350,6 +350,8 @@ with tab_home:
 with tab_add:
     if st.session_state.get("saved_msg"):
         st.success(st.session_state.pop("saved_msg"))
+        if st.session_state.pop("two_amounts", None):
+            st.warning("كان فيه أكتر من رقم، فخدت الأكبر على إنه المبلغ. لو مش هو، احذفه من تحت واكتبه تاني.")
     cats = S["categories"]
     ids = [c["id"] for c in cats]
 
@@ -360,8 +362,10 @@ with tab_add:
         if wide(st.form_submit_button, "سجّل"):
             e = L.parse_quick(q, db, T)
             if not e or e["amount"] <= 0:
-                st.error("اكتب رقم المبلغ")
+                st.error("اكتب المبلغ كمان، زي: 2 كيلو تفاح 120" if any(c.isdigit() for c in q) else "اكتب رقم المبلغ")
             else:
+                if L.quick_amounts(q)[1]:
+                    st.session_state.two_amounts = True
                 e["ts"] = datetime.now(TZ).isoformat(timespec="seconds")
                 add_expense(e)
 
@@ -537,21 +541,28 @@ with tab_hist:
 # ------------------------------------------------------------------ settings
 with tab_set:
     st.markdown("##### الأساسيات")
+    if st.session_state.get("saved_pay"):
+        st.success(st.session_state.pop("saved_pay"))
     with st.form("settings"):
         sal = st.number_input("المرتب الشهري الافتراضي", min_value=0.0, step=500.0, format="%.0f",
                               value=float(S["salary"]))
-        pday = st.number_input("يوم القبض", min_value=1, max_value=28, value=int(S["pay_day"]))
+        pday = st.number_input("يوم القبض (31 = آخر يوم في الشهر)", min_value=1, max_value=31,
+                               value=min(max(1, int(S["pay_day"])), 31))
         sav = st.number_input("هدف الادخار الشهري", min_value=0.0, step=100.0, format="%.0f",
                               value=float(S.get("savings_target", 0)))
         cur_sal = st.number_input(f"مرتب الفترة الحالية ({L.cycle_label(A['start'], A['end'])})",
                                   min_value=0.0, step=100.0, format="%.0f", value=float(A["salary"]))
-        st.caption("تغيير يوم القبض بيغير بداية ونهاية الشهور الجاية.")
+        st.caption("تغيير يوم القبض بيمشي من الفترة الجاية، والشهور اللي فاتت بتفضل زي ما هي.")
+        redo = st.checkbox("يوم القبض كان غلط من الأول: قسّم الشهور القديمة عليه كمان", value=False)
         if wide(st.form_submit_button, "💾 حفظ"):
-            def op(d, sal=sal, pday=pday, sav=sav, cur_sal=cur_sal):
-                d["settings"].update(salary=float(sal), pay_day=int(pday), savings_target=float(sav))
-                cs, _ = L.cycle_for(T, int(pday))
-                d["cycles"].setdefault(cs.isoformat(), {}).update(salary=float(cur_sal), confirmed=True)
-            apply(op, "تعديل الإعدادات")
+            def op(d, sal=sal, pday=pday, sav=sav, cur_sal=cur_sal, redo=redo, was=A["start"]):
+                d["settings"].update(salary=float(sal), savings_target=float(sav))
+                # المرتب المكتوب هو مرتب الفترة اللي اسمها ظاهر جنبه، فبيتسجل عليها قبل ما الحدود تتغيّر
+                d["cycles"].setdefault(L.cycle_key(d, was), {}).update(salary=float(cur_sal), confirmed=True)
+                L.change_pay_day(d, int(pday), T, old_months=redo)
+            if apply(op, "تعديل الإعدادات") and int(pday) != int(S["pay_day"]):
+                cs, ce = L.cycle_for(T, L.pay_rules(st.session_state.db))
+                st.session_state.saved_pay = f"يوم القبض بقى {int(pday)}. الفترة الحالية: {L.cycle_label(cs, ce)}."
             st.rerun()
 
     st.markdown("##### البنود والميزانيات")
