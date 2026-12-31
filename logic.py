@@ -496,17 +496,23 @@ def analyze(db: dict, today: date, start: date | None = None) -> dict:
 
 # ------------------------------------------------------------------ quick entry
 # "1,500" / "1.500" / "12,000" = آلاف؛ "12.5" / "12,5" = كسور.
-_AMOUNT_RE = r"\d{1,3}(?:[.,]\d{3})+(?![\d.,])|\d+(?:[.,]\d+)?"
+# "1,250.50" / "1.250,50" = آلاف وكسور مع بعض.
+_AMOUNT_RE = (r"\d{1,3}(?:,\d{3})+\.\d{1,2}(?!\d)|\d{1,3}(?:\.\d{3})+,\d{1,2}(?!\d)"
+              r"|\d{1,3}(?:[.,]\d{3})+(?![\d.,])|\d+(?:[.,]\d+)?")
 
 
 def _to_amount(s: str) -> float:
     if re.fullmatch(r"\d{1,3}(?:[.,]\d{3})+", s):
         return float(re.sub(r"[.,]", "", s))
+    if "," in s and "." in s:
+        return float(re.sub(r"[.,](?=.*[.,])", "", s).replace(",", "."))
     return float(s.replace(",", "."))
 
 
 # الرقم اللي بعده وحدة ده كمية مش فلوس: "٢ كيلو تفاح ١٢٠" = 120.
 _WEIGHTS = r"كيلو\w*|كجم|كغ|ك|جرام\w*|جم|لتر\w*|مل|متر"
+_BULK = r"كيلو\w*|كجم|كغ|ك|لتر\w*"           # أقل من جنيه للكيلو أو اللتر مش معقول: "لحمة 400 كيلو 2" = 400
+_GRAMS = r"جرام\w*|جم|مل"                    # "جبنة 500 جرام 90" واضحة
 _COUNTS = (r"علب[ةه]?|كيس|[اأ]?كياس|كرتون[ةه]?|كراتين|دست[ةه]|حت[ةه]|حتت|قطع[ةه]?|رغيف|[اأ]رغف[ةه]|طبق|[اأ]طباق|زجاج[ةه]|[اإ]زاز[ةه]"
            r"|[اأ]زايز|باكو|باكيت|عبو[ةه]|مر[ةه]|مرات|فرد|[اأ]فراد|نفر|[اأ]شخاص|يوم|[اأ]يام|[اأ]سبوع|[اأ]سابيع|شهر|شهور|ساع[ةه]|ساعات"
            r"|سندوتش\w*|ساندوتش\w*|تذكر[ةه]|تذاكر|وجب[ةه]|وجبات|كوباي[ةه]|شريط|شرايط|كتاب|كتب|في المي[ةه]|%")
@@ -522,7 +528,7 @@ _DAY_WORDS = ((r"(?<!\w)[اأإآ]ول\s*(?:[اأإآ]?مبارح|[اأإآ]مس
 def quick_amounts(text: str) -> tuple[list[tuple[float, int, int]], bool]:
     """الأرقام اللي ينفع تكون المبلغ، أرجحهم الأول: [(المبلغ، بدايته، نهايته)]، وهل فيه شك بينهم."""
     t = (text or "").translate(_AR_DIGITS)
-    found, sure, gm, doubt = [], [], [], False
+    found, sure, gm, qty, doubt = [], [], [], [], False
     dates = [m.span() for m in re.finditer(r"(?<![\d.,])\d{1,2}\s*/\s*\d{1,2}(?:\s*/\s*\d{2,4})?(?![\d.,])", t)]      # 3/1/2027، و1/2 كيلو
     for m in re.finditer(_AMOUNT_RE, t):
         n, before, after = _to_amount(m.group()), t[:m.start()], t[m.end():]
@@ -544,6 +550,7 @@ def quick_amounts(text: str) -> tuple[list[tuple[float, int, int]], bool]:
                 if top and small <= top or n >= 10 * small and not re.fullmatch(_BREAD, word):
                     count = None
                 doubt = doubt or n < 10 * small or bool(re.fullmatch(_BREAD, word))
+        unit = (weight or count).group().strip() if weight or count else ""
         end = m.end() + (paid.end() if paid else 0)
         start = by.start() if by else m.start()
         if not by and re.match(r"\s*جم(?!\w)", after):     # "500 جم جبنة 90": جرام. و"50 جم" لوحدها: ج.م
@@ -552,11 +559,23 @@ def quick_amounts(text: str) -> tuple[list[tuple[float, int, int]], bool]:
         if paid or by:
             sure.append((n, start, end))
         found.append((n, start, end, bool(weight), bool(weight or count or dated)))
+        if unit and not dated:
+            qty.append((n, start, end, unit))
     if sure:
-        return sorted(sure, key=lambda x: -x[0]), len(sure) > 1
+        sure.sort(key=lambda x: -x[0])
+        return sure, len(sure) > 1 or any(n > sure[0][0] and re.fullmatch(_BULK, unit) for n, _, _, unit in qty)      # "400 كيلو 2 جنيه"
     left = [x[:3] for x in found if not x[4]]
     if left:
         left.sort(key=lambda x: -x[0])
+        best = left[0][0]
+        for n, a, b, unit in sorted(qty):        # الكمية أكبر من المبلغ: يمكن هي المبلغ ("لحمة 400 كيلو 2" كانت بتتسجل جنيهين)
+            if re.fullmatch(_GRAMS, unit):       # "جبنة 500 جرام 90" عادي، و"لحمة 200 جرام 2" لأ
+                doubt = doubt or n > 20 * best
+                continue
+            bulk = re.fullmatch(_BULK, unit)
+            if n > best and (bulk or n >= 10 * best and not re.fullmatch(_BREAD, unit)):
+                left.insert(0, (n, a, b))
+            doubt = doubt or n > best or bool(bulk) and best < 3 * n and n >= 10
         # "3 قهوة 45" واضحة، و"100 أكل 40 تاكسي" لأ
         return left, doubt or len(left) > 1 and left[1][0] * 3 > left[0][0]
     if gm:
