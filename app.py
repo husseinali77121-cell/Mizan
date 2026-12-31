@@ -350,8 +350,8 @@ with tab_home:
 with tab_add:
     if st.session_state.get("saved_msg"):
         st.success(st.session_state.pop("saved_msg"))
-        if st.session_state.pop("two_amounts", None):
-            st.warning("كان فيه أكتر من رقم، فخدت الأكبر على إنه المبلغ. لو مش هو، احذفه من تحت واكتبه تاني.")
+        if two := st.session_state.pop("two_amounts", None):
+            st.warning(f"كان فيه أكتر من رقم، فسجّلت {two} على إنه المبلغ. لو مش هو، احذفه من تحت واكتبه تاني.")
     cats = S["categories"]
     ids = [c["id"] for c in cats]
 
@@ -365,7 +365,7 @@ with tab_add:
                 st.error("اكتب المبلغ كمان، زي: 2 كيلو تفاح 120" if any(c.isdigit() for c in q) else "اكتب رقم المبلغ")
             else:
                 if L.quick_amounts(q)[1]:
-                    st.session_state.two_amounts = True
+                    st.session_state.two_amounts = L.money(e["amount"])
                 e["ts"] = datetime.now(TZ).isoformat(timespec="seconds")
                 add_expense(e)
 

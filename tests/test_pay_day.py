@@ -135,3 +135,10 @@ def test_quick_entry_on_the_page(hub):  # noqa: F811
     assert hub.amounts() == [120] and any("المبلغ كمان" in e.value for e in at.error)
     at = quick(at, "100 أكل 40 تاكسي")
     assert hub.amounts() == [100, 120] and any("أكتر من رقم" in w.value for w in at.warning)
+
+
+def test_the_rent_of_a_month_is_saved_whole_from_the_page(hub):  # noqa: F811
+    at = quick(open_page(), "ايجار 3500 شهر 1")
+    assert hub.amounts() == [3500] and not at.warning
+    at = quick(at, "عيش 20 رغيف 10")
+    assert 10 in hub.amounts() and any("فسجّلت 10 ج.م" in w.value for w in at.warning)

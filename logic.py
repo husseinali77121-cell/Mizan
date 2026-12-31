@@ -510,6 +510,10 @@ _WEIGHTS = r"كيلو\w*|كجم|كغ|ك|جرام\w*|جم|لتر\w*|مل|متر"
 _COUNTS = (r"علب[ةه]?|كيس|[اأ]?كياس|كرتون[ةه]?|كراتين|دست[ةه]|حت[ةه]|حتت|قطع[ةه]?|رغيف|[اأ]رغف[ةه]|طبق|[اأ]طباق|زجاج[ةه]|[اإ]زاز[ةه]"
            r"|[اأ]زايز|باكو|باكيت|عبو[ةه]|مر[ةه]|مرات|فرد|[اأ]فراد|نفر|[اأ]شخاص|يوم|[اأ]يام|[اأ]سبوع|[اأ]سابيع|شهر|شهور|ساع[ةه]|ساعات"
            r"|سندوتش\w*|ساندوتش\w*|تذكر[ةه]|تذاكر|وجب[ةه]|وجبات|كوباي[ةه]|شريط|شرايط|كتاب|كتب|في المي[ةه]|%")
+# كلمة بتوصف الرقم اللي بعدها كمان: "ايجار 3500 شهر 1" = شهر يناير، و"200 يوم 3" = يوم 3. الرقم الصغير بتاعها، والكبير هو الفلوس.
+_NUMBERED = ((r"شهر", 12), (r"يوم", 31), (r"[اأ]سبوع", 53), (r"ساع[ةه]", 24), (r"مر[ةه]|فرد|نفر", 20))
+_BREAD = r"رغيف|[اأ]رغف[ةه]"
+_YEAR = r"20[2-4]\d"
 _MONEY = r"ج\.?\s?م\b|جنيه\w*|جني[ةه]|ج(?!\w)|egp|le(?!\w)|l\.e"
 _DAY_WORDS = ((r"(?<!\w)[اأإآ]ول\s*(?:[اأإآ]?مبارح|[اأإآ]مس)(?!\w)", 2), (r"(?<!\w)[اأإآ]?مبارح(?!\w)", 1), (r"(?<!\w)[اأإآ]مس(?!\w)", 1),
               (r"(?<!\w)(?:ال|[اأإآ])نهارد[ةه](?!\w)", 0))
@@ -518,7 +522,8 @@ _DAY_WORDS = ((r"(?<!\w)[اأإآ]ول\s*(?:[اأإآ]?مبارح|[اأإآ]مس
 def quick_amounts(text: str) -> tuple[list[tuple[float, int, int]], bool]:
     """الأرقام اللي ينفع تكون المبلغ، أرجحهم الأول: [(المبلغ، بدايته، نهايته)]، وهل فيه شك بينهم."""
     t = (text or "").translate(_AR_DIGITS)
-    found, sure = [], []
+    found, sure, gm, doubt = [], [], [], False
+    dates = [m.span() for m in re.finditer(r"(?<![\d.,])\d{1,2}\s*/\s*\d{1,2}(?:\s*/\s*\d{2,4})?(?![\d.,])", t)]      # 3/1/2027، و1/2 كيلو
     for m in re.finditer(_AMOUNT_RE, t):
         n, before, after = _to_amount(m.group()), t[:m.start()], t[m.end():]
         whole = re.sub(r"\D", "", m.group())
@@ -527,9 +532,23 @@ def quick_amounts(text: str) -> tuple[list[tuple[float, int, int]], bool]:
         paid = re.match(rf"\s*(?:{_MONEY})", after, re.I)
         by = re.search(r"(?<!\w)بـ*\s*$", before)
         weight, count = (re.match(rf"\s*(?:{u})(?!\w)", after) for u in (_WEIGHTS, _COUNTS))
-        dated = re.search(r"(?<!\w)(?:يوم|رقم)\s*$", before)
+        dated = (re.search(r"(?<!\w)(?:رقم|سن[ةه]|عام)\s*$", before) or any(a <= m.start() < b for a, b in dates)
+                 or n <= 31 and re.search(r"(?<!\w)(?:ال)?يوم\s*$", before) or n <= 12 and re.search(r"(?<!\w)(?:ال)?شهر\s*$", before)
+                 or re.fullmatch(_YEAR, m.group()) and re.search(r"(?<!\w)شهر\s*\d{1,2}\s*$", before))
+        if count:                                # الوحدة ممكن تكون بتاعة الرقم اللي بعدها، مش بتاعة ده
+            word, rest = count.group().strip(), after[count.end():]
+            nxt = re.match(rf"\s*({_AMOUNT_RE})(?!\s*(?:{_MONEY}|{_WEIGHTS}|{_COUNTS})(?!\w))", rest, re.I)
+            top = next((k for w, k in _NUMBERED if re.fullmatch(w, word)), None)
+            small = _to_amount(nxt.group(1)) if nxt else 0
+            if 0 < small < n:
+                if top and small <= top or n >= 10 * small and not re.fullmatch(_BREAD, word):
+                    count = None
+                doubt = doubt or n < 10 * small or bool(re.fullmatch(_BREAD, word))
         end = m.end() + (paid.end() if paid else 0)
         start = by.start() if by else m.start()
+        if not by and re.match(r"\s*جم(?!\w)", after):     # "500 جم جبنة 90": جرام. و"50 جم" لوحدها: ج.م
+            gm.append((n, start, end))
+            paid, end = None, m.end()
         if paid or by:
             sure.append((n, start, end))
         found.append((n, start, end, bool(weight), bool(weight or count or dated)))
@@ -539,7 +558,9 @@ def quick_amounts(text: str) -> tuple[list[tuple[float, int, int]], bool]:
     if left:
         left.sort(key=lambda x: -x[0])
         # "3 قهوة 45" واضحة، و"100 أكل 40 تاكسي" لأ
-        return left, len(left) > 1 and left[1][0] * 3 > left[0][0]
+        return left, doubt or len(left) > 1 and left[1][0] * 3 > left[0][0]
+    if gm:
+        return sorted(gm, key=lambda x: -x[0]), len(gm) > 1
     # كل الأرقام كميات: "50 علبة" ممكن تكون فلوس، و"2 كيلو" لأ
     left = [x[:3] for x in found if len(found) == 1 and (not x[3] or x[0] >= 10)]
     return left, False
